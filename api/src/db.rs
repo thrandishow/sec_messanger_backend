@@ -38,6 +38,9 @@ pub fn initialize(db: &mut Client) -> Result<()> {
     tx.batch_execute("SELECT pg_advisory_xact_lock(1936214374,1)")?;
     tx.batch_execute(include_str!("schema.sql"))?;
     crate::legacy::import(&mut tx)?;
+    tx.batch_execute(include_str!("spaces.sql"))?;
+    tx.batch_execute(include_str!("engagement.sql"))?;
+    tx.batch_execute(include_str!("resources.sql"))?;
     tx.commit()?;
     Ok(())
 }
@@ -101,30 +104,54 @@ pub struct User {
     pub id: String,
     pub nickname: String,
     pub role: String,
+    pub departments: Vec<String>,
+    // Legacy clients see a deterministic projection, never the old storage column.
     pub department: Option<String>,
     pub active: i32,
 }
 fn user_row(r: &postgres::Row) -> User {
+    let departments: Vec<String> = r.get("departments");
     User {
-        id: r.get(0),
-        nickname: r.get(1),
-        role: r.get(2),
-        department: r.get(3),
-        active: r.get(4),
+        id: r.get("id"),
+        nickname: r.get("nickname"),
+        role: r.get("role"),
+        department: departments.first().cloned(),
+        departments,
+        active: r.get("active"),
     }
 }
 pub fn by_id(db: &mut impl GenericClient, id: &str) -> Result<User> {
-    Ok(user_row(
-        &db.query_opt(
-            "SELECT id,nickname,role,department,active FROM users WHERE id=$1",
-            &[&id],
+    by_id_if_memberships(db, id, None)
+}
+/// A write passes its precondition only after acquiring the common membership
+/// writer lock. Read the user and check the authoritative set in one statement.
+pub(crate) fn by_id_if_memberships(
+    db: &mut impl GenericClient,
+    id: &str,
+    expected: Option<&[String]>,
+) -> Result<User> {
+    let row = db
+        .query_opt(
+            "SELECT u.*,space_membership_matches(u.departments,$2) AS matches
+                            FROM space_users u WHERE u.id=$1",
+            params![id, expected],
         )?
-        .ok_or(Error::MISSING)?,
-    ))
+        .ok_or(Error::MISSING)?;
+    if !row.get::<_, bool>("matches") {
+        return Err(crate::spaces::STALE);
+    }
+    Ok(user_row(&row))
 }
 pub fn session(db: &mut impl GenericClient, hash: &str) -> Result<(User, i64)> {
-    let r=db.query_opt("SELECT u.id,nickname,role,department,active,expires_at FROM sessions s JOIN users u ON u.id=s.user_id WHERE token_hash=$1 AND active=1 AND expires_at>$2",params![hash,now()])?.ok_or(Error::AUTH)?;
-    Ok((user_row(&r), r.get(5)))
+    let r = db
+        .query_opt(
+            "SELECT u.*,s.expires_at FROM sessions s JOIN space_users u ON u.id=s.user_id
+         WHERE s.token_hash=$1 AND u.active=1 AND u.role IN ('admin','moderator','member')
+               AND s.expires_at>$2 FOR SHARE OF u,s",
+            params![hash, now()],
+        )?
+        .ok_or(Error::AUTH)?;
+    Ok((user_row(&r), r.get("expires_at")))
 }
 pub fn auth_admin(user: &User) -> Result<()> {
     if user.role == "admin" {
@@ -133,29 +160,29 @@ pub fn auth_admin(user: &User) -> Result<()> {
         Err(Error::DENIED)
     }
 }
-pub fn can_read(db: &mut impl postgres::GenericClient, u: &User, t: &str) -> Result<bool> {
-    if t == "#general" || t == "#announcements" {
-        return Ok(true);
+fn permitted(db: &mut impl GenericClient, u: &User, t: &str, write: bool) -> Result<bool> {
+    if shifr_broker::valid_room(t) {
+        return exists(
+            db,
+            "SELECT FROM room_permissions WHERE user_id=$1 AND channel=$2
+                           AND (NOT $3::boolean OR can_write)",
+            params![u.id, t, write],
+        );
     }
-    if t.starts_with('#') {
-        return Ok((u.role == "admin" || u.department.as_deref() == Some(t))
-            && exists(db, "SELECT 1 FROM departments WHERE channel=$1", &[&t])?);
+    if !shifr_broker::valid_nick(t) {
+        return Ok(false);
     }
-    exists(
-        db,
-        "SELECT 1 FROM users WHERE nickname=$1 AND id<>$2",
-        params![t, u.id],
-    )
+    // History with a disabled peer remains readable; new DMs require an active peer.
+    // Callers fetching messages/files must still select this actor's side of the DM.
+    exists(db, "SELECT FROM users actor JOIN users peer ON peer.id<>actor.id
+                WHERE actor.id=$1 AND actor.active=1 AND actor.role IN ('admin','moderator','member')
+                AND peer.nickname=$2 AND (NOT $3::boolean OR peer.active=1)", params![u.id, t, write])
 }
-pub fn can_write(db: &mut impl postgres::GenericClient, u: &User, t: &str) -> Result<bool> {
-    Ok(can_read(db, u, t)?
-        && (t != "#announcements" || u.role != "member")
-        && (t.starts_with('#')
-            || exists(
-                db,
-                "SELECT 1 FROM users WHERE nickname=$1 AND active=1",
-                &[&t],
-            )?))
+pub fn can_read(db: &mut impl GenericClient, u: &User, t: &str) -> Result<bool> {
+    permitted(db, u, t, false)
+}
+pub fn can_write(db: &mut impl GenericClient, u: &User, t: &str) -> Result<bool> {
+    permitted(db, u, t, true)
 }
 pub fn attachment_allowed(
     db: &mut impl postgres::GenericClient,

@@ -1,3 +1,4 @@
+use crate::spaces::present;
 use crate::{
     db::{self, User},
     *,
@@ -20,18 +21,29 @@ pub struct Account {
     nickname: String,
     password: String,
     role: String,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    department: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    department: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    departments: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    department_ids: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Update {
     role: String,
-    #[serde(deserialize_with = "Deserialize::deserialize")]
-    department: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    department: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    departments: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "present")]
+    department_ids: Option<Vec<String>>,
+    #[serde(default, rename = "expectedDepartments", deserialize_with = "present")]
+    expected_departments: Option<Vec<String>>,
     active: bool,
     password: Option<String>,
 }
+
 fn valid_user(n: &str, p: &str) -> Result<()> {
     if shifr_broker::valid_nick(&n.to_ascii_lowercase()) && db::valid_password(p) {
         Ok(())
@@ -39,13 +51,8 @@ fn valid_user(n: &str, p: &str) -> Result<()> {
         Err(Error::INPUT)
     }
 }
-fn validate_role(db: &mut impl postgres::GenericClient, r: &str, d: Option<&str>) -> Result<()> {
+fn validate_role(r: &str) -> Result<()> {
     if !matches!(r, "admin" | "moderator" | "member") {
-        return Err(Error::INPUT);
-    }
-    if let Some(d) = d
-        && !db::exists(db, "SELECT 1 FROM departments WHERE channel=$1", &[&d])?
-    {
         return Err(Error::INPUT);
     }
     Ok(())
@@ -101,7 +108,8 @@ pub async fn login(
             let mut tx = db.transaction()?;
             let account = tx
                 .query_opt(
-                    "SELECT id,password_hash FROM users WHERE active=1 AND nickname=$1 AND salt=$2 FOR UPDATE",
+                    "SELECT id,password_hash FROM users WHERE active=1 AND role IN ('admin','moderator','member')
+                     AND nickname=$1 AND salt=$2 FOR UPDATE",
                     db::params![nick, salt], )?.map(|r|(r.get::<_,String>(0),r.get::<_,String>(1)));
             let id = match account {
                 Some((id, expected))
@@ -195,7 +203,7 @@ pub fn admin(db: &mut impl postgres::GenericClient, hash: &str) -> Result<User> 
     db::auth_admin(&u)?;
     Ok(u)
 }
-async fn precheck_admin(app: &Service, h: &HeaderMap) -> Result<String> {
+pub(crate) async fn precheck_admin(app: &Service, h: &HeaderMap) -> Result<String> {
     let hash = cookie_hash(h)?;
     let check = hash.clone();
     app.db.run(move |db| admin(db, &check)).await?;
@@ -213,20 +221,24 @@ pub async fn create_user(
     let key = derive(&app, body.password, salt.clone()).await?;
     let user = app
         .db
+        .clone()
         .run(move |db| {
             let mut tx = db.transaction()?;
+            spaces::lock_memberships(&mut tx)?;
             let actor = admin(&mut tx, &hash)?;
-            validate_role(&mut tx, &body.role, body.department.as_deref())?;
-            let user = db::register(
-                &mut tx,
-                &body.nickname,
-                &salt,
-                &key,
-                &body.role,
-                body.department.as_deref(),
+            validate_role(&body.role)?;
+            let list = spaces::requested_departments(
+                &[],
+                body.departments,
+                body.department_ids,
+                body.department,
             )?;
+            let user = db::register(&mut tx, &body.nickname, &salt, &key, &body.role, None)?;
+            spaces::set_user_departments(&mut tx, &user.id, &list)?;
+            let user = db::by_id(&mut tx, &user.id)?;
             db::audit(&mut tx, Some(&actor.id), "user.create", &user.id, &ip.0)?;
             tx.commit()?;
+            crate::catalog_changed(&app);
             Ok(user)
         })
         .await?;
@@ -250,27 +262,70 @@ pub async fn update_user(
     } else {
         None
     };
-    let user=app.db.run(move|db|{let mut tx=db.transaction()?;
-        tx.batch_execute("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")?;
-        let actor=admin(&mut tx,&hash)?;validate_role(&mut tx,&body.role,body.department.as_deref())?;
-        let prev=db::by_id(&mut tx,&id)?;
-        let removing_admin = prev.role == "admin" && prev.active != 0 && (!body.active || body.role != "admin");
-        let other_admin = "SELECT 1 FROM users WHERE role='admin' AND active=1 AND id<>$1";
-        if removing_admin && !db::exists(&mut tx, other_admin, &[&id])? {
-            return Err(Error(409, "LAST_ADMIN"));
-        }
-        tx.execute("UPDATE users SET role=$1,department=$2,active=$3 WHERE id=$4",db::params![body.role,body.department,i32::from(body.active),id])?;
-        if let Some((salt,key))=&password{tx.execute("UPDATE users SET salt=$1,password_hash=$2 WHERE id=$3",db::params![salt,key,id])?;}
-        tx.execute("DELETE FROM sessions WHERE user_id=$1", &[&id])?;
-        let user=db::by_id(&mut tx,&id)?;
-        let fields=|u:&User|json!({"role":u.role,"department":u.department,"active":u.active!=0});
-        db::audit(&mut tx,Some(&actor.id),"user.update",&json!({"id":id,"before":fields(&prev),"after":fields(&user),"passwordReset":password.is_some()}).to_string(),&ip.0)?;
-        tx.commit()?;
-        Ok(user)
-    }).await?;
-    if let Some(c) = app.active.lock().unwrap().get(&user.id) {
-        c.stop.send_replace(true);
-    }
+    let user = app
+        .db
+        .clone()
+        .run(move |db| {
+            let mut tx = db.transaction()?;
+            spaces::lock_memberships(&mut tx)?;
+            let actor = admin(&mut tx, &hash)?;
+            validate_role(&body.role)?;
+            if body
+                .expected_departments
+                .as_ref()
+                .is_some_and(|ds| ds.iter().any(|d| !shifr_broker::valid_room(d)))
+            {
+                return Err(Error::INPUT);
+            }
+            let prev =
+                db::by_id_if_memberships(&mut tx, &id, body.expected_departments.as_deref())?;
+            let list = spaces::requested_departments(
+                &prev.departments,
+                body.departments,
+                body.department_ids,
+                body.department,
+            )?;
+            let removing_admin =
+                prev.role == "admin" && prev.active != 0 && (!body.active || body.role != "admin");
+            let other_admin = "SELECT 1 FROM users WHERE role='admin' AND active=1 AND id<>$1";
+            if removing_admin && !db::exists(&mut tx, other_admin, &[&id])? {
+                return Err(Error(409, "LAST_ADMIN"));
+            }
+            tx.execute(
+                "UPDATE users SET role=$1,active=$2 WHERE id=$3",
+                db::params![body.role, i32::from(body.active), id],
+            )?;
+            spaces::set_user_departments(&mut tx, &id, &list)?;
+            if let Some((salt, key)) = &password {
+                tx.execute(
+                    "UPDATE users SET salt=$1,password_hash=$2 WHERE id=$3",
+                    db::params![salt, key, id],
+                )?;
+            }
+            tx.execute("DELETE FROM sessions WHERE user_id=$1", &[&id])?;
+            let user = db::by_id(&mut tx, &id)?;
+            let fields =
+                |u: &User| json!({"role":u.role,"departments":u.departments,"active":u.active!=0});
+            let before = fields(&prev);
+            let after = fields(&user);
+            let changed = before != after;
+            db::audit(
+                &mut tx,
+                Some(&actor.id),
+                "user.update",
+                &json!({"id":id,"before":before,"after":after,"passwordReset":password.is_some()})
+                    .to_string(),
+                &ip.0,
+            )?;
+            let disconnect = spaces::disconnect_after_commit(&app, std::slice::from_ref(&user.id));
+            tx.commit()?;
+            disconnect();
+            if changed {
+                crate::catalog_changed(&app);
+            }
+            Ok(user)
+        })
+        .await?;
     Ok(Json(json!({"user":user})))
 }
 pub fn bootstrap() -> Result<()> {
@@ -303,7 +358,7 @@ pub fn bootstrap() -> Result<()> {
     let mut db = db::config()?.connect(postgres::NoTls)?;
     db::initialize(&mut db)?;
     let mut tx = db.transaction()?;
-    tx.batch_execute("LOCK TABLE users IN SHARE ROW EXCLUSIVE MODE")?;
+    spaces::lock_memberships(&mut tx)?;
     if db::exists(
         &mut tx,
         "SELECT 1 FROM users WHERE role='admin' AND active=1",

@@ -30,9 +30,12 @@ test('legacy import rolls back, retries once, preserves identity sequences and r
     });
   }
   assert.equal(migrate('').status, 0);
+  const migrationNames = () => sql(target.PGDATABASE, 'SELECT name FROM storage_migrations ORDER BY name');
+  const beforeImport = migrationNames();
   assert.equal(migrate(path).status, 1);
   assert.equal(sql(target.PGDATABASE, 'SELECT count(*) FROM users'), '0');
-  assert.equal(sql(target.PGDATABASE, 'SELECT count(*) FROM storage_migrations'), '0');
+  assert.equal(migrationNames(), beforeImport, 'failed import must not change any migration markers');
+  assert.equal(sql(target.PGDATABASE, "SELECT count(*) FROM storage_migrations WHERE name='sqlite-v1'"), '0');
 
   const repair = new DatabaseSync(path);
   repair.prepare('UPDATE sessions SET user_id=?').run(id);

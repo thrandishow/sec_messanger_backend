@@ -11,12 +11,16 @@
     "build": "cargo build --locked --manifest-path api/Cargo.toml && cargo build --locked --manifest-path broker/Cargo.toml && cargo build --locked --manifest-path admin/Cargo.toml",
     "test": "node scripts/test-postgres.mjs test/*.test.ts",
     "test:integration": "node scripts/test-postgres.mjs test/integration/*.test.ts",
+    "pretest:browser": "cargo build --locked --manifest-path api/Cargo.toml && cargo build --locked --manifest-path broker/Cargo.toml && NEXT_PUBLIC_API_URL= npm --prefix ../project_front run build",
+    "test:browser": "node scripts/test-postgres.mjs --test-concurrency=1 test/browser/*.test.ts",
+    "posttest:browser": "npm --prefix ../project_front run test:browser:lifecycle",
     "test:stack": "SHIFR_TEST_PROXY=1 node scripts/test-postgres.mjs test/integration/*.test.ts",
     "check": "npm run build && npm test && npm run test:integration",
     "dev": "set -a; . ./.env && exec cargo run --locked --manifest-path api/Cargo.toml",
     "start": "set -a; . ./.env && exec ./api/target/debug/shifr-api"
   },
   "devDependencies": {
+    "@types/node": "24.19.2",
     "ws": "8.22.2"
   }
 }

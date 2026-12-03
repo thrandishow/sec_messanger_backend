@@ -5,8 +5,13 @@ import { spawn, execFileSync, type ChildProcess } from 'node:child_process';
 import { createServer, connect } from 'node:net';
 import { once } from 'node:events';
 import { resolve } from 'node:path';
-export const apiBinary = resolve(process.env.API_BINARY ?? 'api/target/debug/shifr-api');
-export const brokerBinary = resolve(process.env.BROKER_BINARY ?? 'broker/target/debug/shifr-broker');
+function serviceBinary(crate: 'api' | 'broker', override?: string) {
+  if (override !== undefined) return resolve(override);
+  const target = process.env.CARGO_TARGET_DIR || `${crate}/target`;
+  return resolve(target, 'debug', `shifr-${crate}${process.platform === 'win32' ? '.exe' : ''}`);
+}
+export const apiBinary = serviceBinary('api', process.env.API_BINARY);
+export const brokerBinary = serviceBinary('broker', process.env.BROKER_BINARY);
 const databases = new Map<string,string>();
 export function testDatabase(legacy?:string){
   const key=legacy && legacy!==':memory:' ? legacy : randomUUID();

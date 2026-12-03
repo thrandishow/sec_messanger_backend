@@ -9,7 +9,8 @@ use serde::Deserialize;
 use serde_json::Value;
 type Output = Result<Json<Value>>;
 pub const FILE_LIMIT: usize = 10 * 1024 * 1024;
-const USERS: &str = "SELECT id,nickname,role,department,active FROM users ORDER BY nickname";
+const USERS: &str = "SELECT id,nickname,role,departments[1] AS department,departments,active
+                     FROM space_users ORDER BY nickname";
 const DEPARTMENTS: &str = "SELECT channel,name FROM departments ORDER BY name";
 #[derive(Deserialize)]
 pub struct Page {
@@ -28,15 +29,22 @@ fn cursor(v: Option<i64>) -> Result<i64> {
 }
 pub async fn directory(State(app): State<App>, h: HeaderMap) -> Output {
     let hash = cookie_hash(&h)?;
-    app.db.run(move|db|{let u=identity(db,&hash)?;
-        let mut channels=vec![json!({"channel":"#general","name":"Общий чат"}),json!({"channel":"#announcements","name":"Объявления"})];
-        channels.extend(db::rows(db,"SELECT channel,name FROM departments WHERE $1='admin' OR channel=$2 ORDER BY name",db::params![u.role,u.department])?);
-        let users=db::rows(db,"SELECT nickname FROM users WHERE active=1 ORDER BY nickname", &[])?;
-        let result=db.query("SELECT DISTINCT nickname FROM messages m JOIN users u ON u.id=CASE WHEN m.sender=$1
+    app.db.run(move |db| {
+        let mut tx = db.transaction()?;
+        let u = identity(&mut tx, &hash)?;
+        let channels = db::rows(&mut tx, "SELECT channel,name,kind,department,creator,can_write AS \"canWrite\"
+             FROM room_permissions WHERE user_id=$1 ORDER BY CASE channel WHEN '#general' THEN 0
+             WHEN '#announcements' THEN 1 ELSE 2 END,name,channel", &[&u.id])?;
+        let departments = db::rows(&mut tx, "SELECT d.channel,d.name FROM departments d
+             JOIN room_permissions r ON r.channel=d.channel AND r.department=d.channel
+             WHERE r.user_id=$1 ORDER BY d.name,d.channel", &[&u.id])?;
+        let users = db::rows(&mut tx, "SELECT nickname FROM users WHERE active=1 ORDER BY nickname", &[])?;
+        let result = tx.query("SELECT DISTINCT nickname FROM messages m JOIN users u ON u.id=CASE WHEN m.sender=$1
              THEN m.recipient ELSE m.sender END WHERE m.recipient IS NOT NULL AND (m.sender=$1 OR
-             m.recipient=$1) LIMIT 200",&[&u.id])?;
-        let conversations:Vec<String>=result.iter().map(|r|r.get(0)).collect();
-        Ok(Json(json!({ "channels":channels,"users":users,"conversations":conversations})))
+             m.recipient=$1) LIMIT 200", &[&u.id])?;
+        let conversations: Vec<String> = result.iter().map(|r| r.get(0)).collect();
+        tx.commit()?;
+        Ok(Json(json!({"channels":channels,"departments":departments,"users":users,"conversations":conversations})))
     }).await
 }
 pub async fn history(State(app): State<App>, h: HeaderMap, Query(q): Query<History>) -> Output {
@@ -45,8 +53,10 @@ pub async fn history(State(app): State<App>, h: HeaderMap, Query(q): Query<Histo
     let n = cursor(q.before)?;
     app.db
         .run(move |db| {
-            let u = identity(db, &hash)?;
-            let messages = db::history(db, &u, &t, n)?;
+            let mut tx = db.transaction()?;
+            let u = identity(&mut tx, &hash)?;
+            let messages = db::history(&mut tx, &u, &t, n)?;
+            tx.commit()?;
             let next = (messages.len() == 50).then(|| messages[0]["id"].clone());
             Ok(Json(json!({"messages":messages,"nextBefore":next})))
         })
@@ -56,10 +66,12 @@ pub async fn users(State(app): State<App>, h: HeaderMap) -> Output {
     let hash = cookie_hash(&h)?;
     app.db
         .run(move |db| {
-            auth::admin(db, &hash)?;
-            Ok(Json(
-                json!({"users":db::rows(db,USERS, &[])?,"departments":db::rows(db,DEPARTMENTS, &[])?}),
-            ))
+            let mut tx = db.transaction()?;
+            auth::admin(&mut tx, &hash)?;
+            let users = db::rows(&mut tx, USERS, &[])?;
+            let departments = db::rows(&mut tx, DEPARTMENTS, &[])?;
+            tx.commit()?;
+            Ok(Json(json!({"users":users,"departments":departments})))
         })
         .await
 }
@@ -68,6 +80,21 @@ pub async fn users(State(app): State<App>, h: HeaderMap) -> Output {
 pub struct Department {
     channel: String,
     name: String,
+    #[serde(default)]
+    members: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DepartmentEdit {
+    name: String,
+    #[serde(default, deserialize_with = "spaces::present")]
+    members: Option<Vec<String>>,
+    #[serde(
+        default,
+        rename = "expectedMembers",
+        deserialize_with = "spaces::present"
+    )]
+    expected_members: Option<Vec<String>>,
 }
 pub async fn department(
     State(app): State<App>,
@@ -75,30 +102,98 @@ pub async fn department(
     h: HeaderMap,
     Input(b): Input<Department>,
 ) -> Result<(StatusCode, Json<Value>)> {
-    let hash = cookie_hash(&h)?;
+    let edit = DepartmentEdit {
+        name: b.name,
+        members: Some(b.members),
+        expected_members: None,
+    };
+    let hash = auth::precheck_admin(&app, &h).await?;
+    let result = save_department(app, hash, ip, b.channel, edit, true).await?;
+    Ok((StatusCode::CREATED, result))
+}
+pub async fn update_department(
+    State(app): State<App>,
+    Extension(ip): Extension<ClientIp>,
+    Path(channel): Path<String>,
+    h: HeaderMap,
+    Input(b): Input<DepartmentEdit>,
+) -> Output {
+    let hash = auth::precheck_admin(&app, &h).await?;
+    save_department(app, hash, ip, channel, b, false).await
+}
+async fn save_department(
+    app: App,
+    hash: String,
+    ip: ClientIp,
+    channel: String,
+    edit: DepartmentEdit,
+    create: bool,
+) -> Output {
     app.db
+        .clone()
         .run(move |db| {
             let mut tx = db.transaction()?;
-            let u = auth::admin(&mut tx, &hash)?;
-            let name = b.name.trim();
-            if !shifr_broker::valid_room(&b.channel)
-                || matches!(b.channel.as_str(), "#general" | "#announcements")
-                || !(1..=80).contains(&name.encode_utf16().count())
+            spaces::lock_memberships(&mut tx)?;
+            let actor = auth::admin(&mut tx, &hash)?;
+            if !shifr_broker::valid_room(&channel)
+                || matches!(channel.as_str(), "#general" | "#announcements")
             {
                 return Err(Error::INPUT);
             }
-            if tx.execute(
-                "INSERT INTO departments(channel,name) VALUES($1,$2) ON CONFLICT DO NOTHING",
-                db::params![b.channel, name],
-            )? == 0
-            {
-                return Err(Error(409, "ALREADY_EXISTS"));
+            let name = spaces::label(&edit.name)?;
+            let previous = if create {
+                Vec::new()
+            } else {
+                spaces::department_members(&mut tx, &channel, edit.expected_members.as_deref())?
+            };
+            if create {
+                if tx.execute(
+                    "INSERT INTO departments(channel,name) VALUES($1,$2) ON CONFLICT DO NOTHING",
+                    db::params![channel, name],
+                )? == 0
+                {
+                    return Err(Error(409, "ALREADY_EXISTS"));
+                }
+                spaces::insert_room(&mut tx, &channel, name, "chat", Some(&channel), &actor.id)?;
+            } else {
+                if tx.execute(
+                    "UPDATE departments SET name=$2 WHERE channel=$1",
+                    db::params![channel, name],
+                )? == 0
+                {
+                    return Err(Error::MISSING);
+                }
+                if tx.execute(
+                    "UPDATE rooms SET name=$2 WHERE channel=$1 AND department=$1 AND kind='chat'",
+                    db::params![channel, name],
+                )? != 1
+                {
+                    return Err(Error::INTERNAL);
+                }
             }
-            db::audit(&mut tx, Some(&u.id), "department.create", &b.channel, &ip.0)?;
+            let (members, changed) = if let Some(mut members) = edit.members {
+                members.sort();
+                members.dedup();
+                let changed =
+                    spaces::set_department_members(&mut tx, &channel, &previous, &members)?;
+                (members, changed)
+            } else {
+                (previous, Vec::new())
+            };
+            let action = if create {
+                "department.create"
+            } else {
+                "department.update"
+            };
+            db::audit(&mut tx, Some(&actor.id), action, &channel, &ip.0)?;
+            let disconnect = spaces::disconnect_after_commit(&app, &changed);
             tx.commit()?;
-            Ok((
-                StatusCode::CREATED,
-                Json(json!({"channel":b.channel,"name":name})),
+            // Run inside the DB job: disconnecting the HTTP client must not suppress
+            // socket revocations or invalidation after its transaction has committed.
+            disconnect();
+            crate::catalog_changed(&app);
+            Ok(Json(
+                json!({"channel":channel,"name":name,"members":members}),
             ))
         })
         .await
@@ -120,40 +215,24 @@ pub async fn audit(State(app): State<App>, h: HeaderMap, Query(q): Query<Page>) 
         })
         .await
 }
-pub async fn resources(State(app): State<App>, h: HeaderMap) -> Output {
-    let hash = cookie_hash(&h)?;
-    app.db.run(move|db|{identity(db,&hash)?;
-        Ok(Json(json!({"files":db::rows(db,"SELECT id,name,size,created_at FROM files WHERE scope='resource' ORDER BY created_at
-             DESC", &[])?}))) }).await
-}
-pub async fn delete_resource(
-    State(app): State<App>,
-    Extension(ip): Extension<ClientIp>,
-    Path(id): Path<String>,
-    h: HeaderMap,
-) -> Result<StatusCode> {
-    let hash = cookie_hash(&h)?;
-    app.db
-        .run(move |db| {
-            let mut tx = db.transaction()?;
-            let u = identity(&mut tx, &hash)?;
-            if u.role == "member" {
-                return Err(Error::DENIED);
-            }
-            if tx.execute("DELETE FROM files WHERE id=$1 AND scope='resource'", &[&id])? == 0 {
-                return Err(Error::MISSING);
-            }
-            db::audit(&mut tx, Some(&u.id), "resource.delete", &id, &ip.0)?;
-            tx.commit()?;
-            Ok(StatusCode::NO_CONTENT)
-        })
-        .await
-}
 #[derive(Deserialize)]
 pub struct Upload {
     scope: String,
     name: String,
     target: Option<String>,
+}
+fn upload_allowed(
+    db: &mut impl postgres::GenericClient,
+    u: &db::User,
+    scope: &str,
+    dest: &str,
+) -> Result<()> {
+    match scope {
+        "resource" | "resource-draft" => crate::resources::check_upload(db, u, scope, dest),
+        "chat" if db::can_write(db, u, dest)? => Ok(()),
+        "chat" => Err(Error::DENIED),
+        _ => Err(Error::INPUT),
+    }
 }
 pub async fn upload(
     State(app): State<App>,
@@ -162,8 +241,6 @@ pub async fn upload(
     req: Request,
 ) -> Result<(StatusCode, Json<Value>)> {
     let hash = cookie_hash(req.headers())?;
-    let check = hash.clone();
-    app.db.run(move |db| identity(db, &check)).await?;
     if req
         .headers()
         .get("content-type")
@@ -180,9 +257,18 @@ pub async fn upload(
     let dest = q
         .target
         .as_deref()
+        .filter(|s| !s.is_empty())
         .map(target)
         .transpose()?
         .unwrap_or_default();
+    // Reject disallowed uploads before buffering any bytes, then recheck on commit.
+    let (check, scope, target) = (hash.clone(), q.scope.clone(), dest.clone());
+    app.db
+        .run(move |db| {
+            let u = identity(db, &check)?;
+            upload_allowed(db, &u, &scope, &target)
+        })
+        .await?;
     let bytes = tokio::time::timeout(
         Duration::from_secs(10),
         axum::body::to_bytes(req.into_body(), FILE_LIMIT),
@@ -196,18 +282,16 @@ pub async fn upload(
     app.db
         .run(move |db| {
             let mut tx = db.transaction()?;
-            let u = identity(&mut tx, &hash)?;
-            tx.batch_execute("LOCK TABLE files IN SHARE ROW EXCLUSIVE MODE")?;
-            match q.scope.as_str() {
-                "resource" if u.role != "member" => {}
-                "chat" if db::can_write(&mut tx, &u, &dest)? => {}
-                "resource" | "chat" => return Err(Error::DENIED),
-                _ => return Err(Error::INPUT),
+            if q.scope == "resource" {
+                crate::resources::lock_library(&mut tx)?;
             }
+            let u = identity(&mut tx, &hash)?;
+            upload_allowed(&mut tx, &u, &q.scope, &dest)?;
+            tx.batch_execute("LOCK TABLE files IN SHARE ROW EXCLUSIVE MODE")?;
             tx.execute(
-                "DELETE FROM files WHERE scope='chat' AND created_at<$1 AND NOT EXISTS(SELECT 1 FROM
-             messages WHERE file_id=files.id)",
-                db::params![db::now() - 86400000],
+                "DELETE FROM files WHERE created_at<$1 AND (scope='resource-draft' OR
+                 (scope='chat' AND NOT EXISTS(SELECT 1 FROM messages WHERE file_id=files.id)))",
+                db::params![db::now() - crate::resources::DRAFT_TTL_MS],
             )?;
             let size: i64 = tx
                 .query_one("SELECT coalesce(sum(size),0)::bigint FROM files", &[])?
@@ -230,6 +314,9 @@ pub async fn upload(
                     db::now()
                 ],
             )?;
+            if q.scope == "resource" {
+                crate::resources::publish_legacy(&mut tx, &id, &q.name, &dest)?;
+            }
             db::audit(&mut tx, Some(&u.id), "file.upload", &id, &ip.0)?;
             tx.commit()?;
             Ok((
@@ -251,18 +338,40 @@ pub async fn download(
         .run(move |db| {
             let mut tx = db.transaction()?;
             let user = identity(&mut tx, &hash)?;
-            let row=tx.query_opt("SELECT f.name,f.scope,f.owner,f.target,m.sender,m.recipient FROM files f LEFT JOIN messages m ON m.file_id=f.id WHERE f.id=$1 FOR SHARE OF f", &[&id])?.ok_or(Error::MISSING)?;
-            let (name,scope,owner,target,sender,recipient):(String,String,String,String,Option<String>,Option<String>)=(row.get(0),row.get(1),row.get(2),row.get(3),row.get(4),row.get(5));
-            let allowed = scope == "resource"
-                || match (sender, recipient) {
-                    (Some(from), Some(to)) => from == user.id || to == user.id,
-                    (Some(_), None) => db::can_read(&mut tx, &user, &target)?,
-                    _ => owner == user.id && db::can_read(&mut tx, &user, &target)?,
+            let row = tx
+                .query_opt(
+                    "SELECT f.name,f.scope,f.owner,f.target,m.sender,m.recipient,f.created_at
+                FROM files f LEFT JOIN messages m ON m.file_id=f.id WHERE f.id=$1 FOR SHARE OF f",
+                    &[&id],
+                )?
+                .ok_or(Error::MISSING)?;
+            let name: String = row.get(0);
+            let scope: &str = row.get(1);
+            let content: Vec<u8> = if scope == "resource" {
+                crate::resources::download_resource(&mut tx, &user.id, &id)?
+            } else {
+                let owner: &str = row.get(2);
+                let target: &str = row.get(3);
+                let allowed = match scope {
+                    "resource-draft" => {
+                        owner == user.id
+                            && row.get::<_, i64>(6) >= db::now() - crate::resources::DRAFT_TTL_MS
+                    }
+                    "chat" => {
+                        match (row.get::<_, Option<&str>>(4), row.get::<_, Option<&str>>(5)) {
+                            (Some(from), Some(to)) => from == user.id || to == user.id,
+                            (Some(_), None) => db::can_read(&mut tx, &user, target)?,
+                            _ => owner == user.id && db::can_read(&mut tx, &user, target)?,
+                        }
+                    }
+                    _ => false,
                 };
-            if !allowed {
-                return Err(Error::MISSING);
-            }
-            let content:Vec<u8>=tx.query_one("SELECT content FROM files WHERE id=$1",&[&id])?.get(0);
+                if !allowed {
+                    return Err(Error::MISSING);
+                }
+                tx.query_one("SELECT content FROM files WHERE id=$1", &[&id])?
+                    .get(0)
+            };
             db::audit(&mut tx, Some(&user.id), "file.download", &id, &ip.0)?;
             tx.commit()?;
             Ok((name, content))

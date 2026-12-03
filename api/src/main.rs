@@ -1,7 +1,11 @@
 mod auth;
+mod changes;
 mod db;
+mod engagement;
 mod http;
 mod legacy;
+mod resources;
+mod spaces;
 mod ws;
 use axum::{
     Json, Router,
@@ -11,6 +15,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use changes::{activity_changed, catalog_changed};
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -51,6 +56,7 @@ pub struct Service {
     cfg: Config,
     slots: Arc<Semaphore>,
     active: Mutex<HashMap<String, Connection>>,
+    changes: tokio::sync::broadcast::Sender<changes::Change>,
     rates: Mutex<Rates>,
 }
 struct Connection {
@@ -320,15 +326,23 @@ fn routes(app: App) -> Router {
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/chat/status", get(auth::status))
         .route("/api/directory", get(http::directory))
+        .route("/api/rooms", post(spaces::create_room))
+        .route("/api/messages/activity", post(engagement::summary))
+        .route("/api/messages/read", post(engagement::mark_read))
+        .route("/api/messages/{id}/activity", get(engagement::detail))
+        .route("/api/messages/{id}/reaction", post(engagement::reaction))
         .route("/api/history", get(http::history))
-        .route("/api/admin/users", get(http::users).post(auth::create_user))
-        .route("/api/admin/users/{id}", post(auth::update_user))
-        .route("/api/admin/departments", post(http::department))
         .route("/api/admin/audit", get(http::audit))
-        .route("/api/resources", get(http::resources))
-        .route("/api/resources/{id}/delete", post(http::delete_resource))
         .route("/api/files/{id}", get(http::download))
         .layer(DefaultBodyLimit::max(4096))
+        // A department roster contains an array of IDs; keep ordinary command limits small.
+        .merge(Router::new()
+            .route("/api/admin/users", get(http::users).post(auth::create_user))
+            .route("/api/admin/users/{id}", post(auth::update_user))
+            .route("/api/admin/departments", post(http::department))
+            .route("/api/admin/departments/{channel}", post(http::update_department))
+            .layer(DefaultBodyLimit::max(64 * 1024)))
+        .merge(resources::routes().layer(DefaultBodyLimit::max(16 * 1024)))
         .route("/api/files", post(http::upload))
         .layer(middleware::from_fn_with_state(app.clone(),guard))
         .with_state(app)
@@ -427,6 +441,7 @@ async fn run() -> Result<()> {
         db: pool.clone(),
         slots: Arc::new(Semaphore::new(4)),
         active: Mutex::default(),
+        changes: tokio::sync::broadcast::channel(256).0,
         rates: Mutex::new(Rates {
             windows: HashMap::new(),
             swept: Instant::now(),

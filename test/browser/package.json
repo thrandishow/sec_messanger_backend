@@ -1,0 +1,10 @@
+{
+  "name": "shifr-browser-acceptance",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24 <25" },
+  "devDependencies": {
+    "@types/node": "24.19.2",
+    "playwright": "1.65.2"
+  }
+}

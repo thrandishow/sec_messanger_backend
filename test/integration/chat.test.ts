@@ -76,12 +76,16 @@ test('Rust broker: HTTPS auth, WSS rooms, direct messages, logout, expiry, and o
   const seed = legacyDatabase(env.DATABASE_PATH);
   const aliceId = seed.account('alice','test-password-123');
   seed.account('bob','test-password-123');
+  // Model the previous release, then exercise the real migration rather than writing a deprecated live column.
+  seed.db.exec(`ALTER TABLE users ADD COLUMN department TEXT;
+    CREATE TABLE departments(channel TEXT PRIMARY KEY,name TEXT);
+    INSERT INTO departments VALUES('#finance','Финансы'),('#private','Другой отдел');
+    UPDATE users SET department='#finance' WHERE nickname='bob'`);
   const oldCookie = seed.session(aliceId, 60_000);
   seed.db.close();
   const database=testDatabase(env.DATABASE_PATH);
   const promoted=spawnSync(apiBinary,['admin','--promote','alice'],{env:{...process.env,...env,...database}});
   assert.equal(promoted.status,0,promoted.stderr.toString());
-  sql(database.PGDATABASE,"INSERT INTO departments VALUES('#finance','Финансы'),('#private','Другой отдел'); UPDATE users SET department='#finance' WHERE nickname='bob'");
   const app=await startApi(env);
   t.after(()=>app.close());
   const apiPort=app.port;

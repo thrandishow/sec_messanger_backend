@@ -116,7 +116,7 @@ pub async fn upgrade(
     Ok(ws.max_frame_size(4096).max_message_size(4096).write_buffer_size(0).max_write_buffer_size(65536)
         .on_upgrade(move|mut socket|async move{
             let _registration=registration;
-            let err=tokio::select!{_=cancel.changed()=>None,_=tokio::time::sleep(Duration::from_millis((expiry-db::now()).max(0) as u64))=>None,r=chat(&app,&hash,&user.nickname,&mut socket)=>r.err()};
+            let err=tokio::select!{_=cancel.changed()=>None,_=tokio::time::sleep(Duration::from_millis((expiry-db::now()).max(0) as u64))=>None,r=chat(&app,&hash,&user.id,&user.nickname,&mut socket)=>r.err()};
             if let Some(e)=err{let _=send_error(&mut socket,e.1).await;}
             let code=match err{Some(Error(429,_))=>1008,Some(Error(400,_))=>1003,Some(_)=>1011,None=>1000};
             let _=timeout(Duration::from_millis(250),socket.send(Message::Close(Some(CloseFrame{code,reason:"".into()})))).await;
@@ -363,7 +363,14 @@ impl Chat<'_> {
         }
     }
 }
-async fn chat(app: &Service, hash: &str, nick: &str, ws: &mut WebSocket) -> Result<()> {
+async fn chat(
+    app: &Service,
+    hash: &str,
+    user_id: &str,
+    nick: &str,
+    ws: &mut WebSocket,
+) -> Result<()> {
+    let mut changes = app.changes.subscribe();
     let handshake = async {
         let mut b = connect(&app.cfg).await?;
         write(
@@ -406,6 +413,27 @@ async fn chat(app: &Service, hash: &str, nick: &str, ws: &mut WebSocket) -> Resu
     loop {
         let deadline = chat.pending.as_ref().map(|p| p.deadline);
         tokio::select! {
+            changed = changes.recv() => match changed {
+                Ok(changes::Change::Directory) => event(ws, &json!({"type":"directory_changed"})).await?,
+                Ok(changes::Change::Activity(hints)) => {
+                    let ids: Vec<_> = hints.iter().filter_map(|h|h.candidate(user_id, &chat.rooms)).collect();
+                    if !ids.is_empty() {
+                        let check = hash.to_owned();
+                        match app.db.run(move |db| changes::visible_activity(db, &check, &ids)).await {
+                            Ok(visible) if !visible.is_empty() => event(ws, &json!({"type":"activity_changed", "ids":visible})).await?,
+                            Ok(_) => {}, Err(Error::AUTH) => return Err(Error::AUTH),
+                            Err(_) => event(ws, &json!({"type":"resync"})).await?,
+                        }
+                    }
+                }
+                Ok(changes::Change::Resync) => event(ws, &json!({"type":"resync"})).await?,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    // The client reloads from PostgreSQL; queued invalidations are already covered.
+                    changes = app.changes.subscribe();
+                    event(ws, &json!({"type":"resync"})).await?;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
+            },
             _ = async {
                 match deadline {
                     Some(t) => tokio::time::sleep_until(t).await,
