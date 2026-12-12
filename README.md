@@ -58,6 +58,11 @@
 
 ## Запуск в Linux без Docker
 
+Перед первым запуском [установите зависимости](docs/linux.md#зависимости): Nginx,
+PostgreSQL, инструменты сборки, Node.js 24 с npm и Rust 1.91.1+ с Cargo.
+`start-linux.sh` сам их не устанавливает. В OrbStack выполняйте команды внутри Ubuntu
+и возьмите её IPv4 из `ip -br -4 addr`, а не адрес Mac.
+
 Из `project_back` выполните от обычного пользователя, подставив LAN-IP этого сервера:
 
 ```bash

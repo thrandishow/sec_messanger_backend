@@ -7,33 +7,87 @@
 
 ## Зависимости
 
-Нужен Linux с пользовательским systemd и обычная локальная или SSH-сессия.
-Для Debian/Ubuntu установите серверные программы и инструменты сборки:
+`start-linux.sh` собирает приложение, но **не устанавливает системные пакеты, Node.js и Rust**.
+Если видите `Нужна команда node. См. docs/linux.md.`, проверьте все зависимости ниже:
+скрипт останавливается на первой недостающей команде. Ничего переустанавливать в Docker не нужно.
+
+Выполняйте команды в Bash **на сервере** от пользователя, который будет запускать приложение.
+В OrbStack это терминал Ubuntu, а не macOS. `sudo` нужен только для системных пакетов.
+Если нужные версии уже установлены, переходите к шагу 4.
+
+### 1. Системные пакеты (Ubuntu 24.04 / Debian)
+
+Для новой установки нужны Nginx и PostgreSQL, а для сборки — компилятор,
+заголовки библиотек и `pkg-config`. Понадобится доступ к пакетным репозиториям,
+а при сборке — к реестрам npm и Cargo либо заполненные кеши.
+
+> **Переносите данные из Compose?** До первого запуска прочитайте раздел
+> [«Данные и переход с Compose»](#данные-и-переход-с-compose). Нативная установка
+> не подхватит том Docker автоматически. Для переноса из PostgreSQL 17 выберите
+> [пакеты PostgreSQL 17](https://www.postgresql.org/download/linux/ubuntu/) вместо
+> стандартных `postgresql` и `postgresql-client` ниже: в Ubuntu 24.04 они ставят версию 16.[4]
 
 ```bash
-sudo apt update
-sudo apt install nginx postgresql postgresql-client libpq-dev libssl-dev build-essential pkg-config openssl curl iproute2 util-linux
+sudo apt update && sudo apt install \
+  nginx postgresql postgresql-client libpq-dev libssl-dev \
+  build-essential pkg-config openssl curl ca-certificates git \
+  xz-utils iproute2 util-linux python3
 ```
 
-Для сборки также нужны **Node.js 24.x с npm** и **Rust 1.91.1 или новее с Cargo**.
-Проверьте версии под той учётной записью, которая будет запускать приложение.
-[Node.js 24 для Linux](https://nodejs.org/en/download) · [Установка Rust](https://rustup.rs/).
+### 2. Node.js 24 и npm для сборки веб-интерфейса
+
+Нужна именно ветка **24.x**. Если `node -v` показывает другую версию, не удаляйте
+системный Node.js: установите версию для своего пользователя через `nvm`.[1][2]
+Если `nvm` уже настроен, достаточно `nvm install 24` и `nvm use 24`.
 
 ```bash
-node --version
+set -o pipefail
+export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
+mkdir -p "$NVM_DIR" &&
+  curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.41.0/install.sh | bash &&
+  . "$NVM_DIR/nvm.sh" &&
+  nvm install 24 && nvm use 24
+```
+
+### 3. Rust и Cargo для API, брокера и утилиты управления
+
+Нужны **Rust 1.91.1 или новее** и Cargo. Для первой установки используйте `rustup`.[3]
+Если `rustup` уже есть, вместо установки выполните `rustup update stable`.
+
+```bash
+set -o pipefail
+curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal &&
+  . "$HOME/.cargo/env"
+```
+
+### 4. Проверка перед запуском
+
+Из каталога `project_back` в том же терминале выполните:
+
+```bash
+node --version                 # v24.x.x
 npm --version
-rustc --version
+rustc --version                # 1.91.1 или новее
 cargo --version
 pg_config --version
-systemctl --user status
+pg_bin="${PG_BINDIR:-$(pg_config --bindir)}"
+"$pg_bin/postgres" --version
+"$pg_bin/initdb" --version
+/usr/sbin/nginx -v
+systemctl --user show-environment >/dev/null && echo 'systemd --user доступен'
+test -r ../project_front/package-lock.json && echo 'project_front найден'
+ip -br -4 addr
 ```
 
-Скрипт находит серверные бинарники PostgreSQL через `pg_config --bindir`.
-При нескольких версиях задайте, например, `export PG_BINDIR=/usr/lib/postgresql/17/bin`.
-При переносе из Compose с PostgreSQL 17 используйте PostgreSQL 17 на принимающем сервере. Пакет Ubuntu 24.04 по умолчанию
-содержит PostgreSQL 16. [Пакеты PostgreSQL для Ubuntu](https://www.postgresql.org/download/linux/ubuntu/).
+Если `node` или `cargo` не видны в новом терминале, загрузите окружение
+(`. "$NVM_DIR/nvm.sh"` и `nvm use 24` для настроенного `nvm`, `. "$HOME/.cargo/env"`
+для Rust). Не запускайте `sudo ./start-linux.sh`: скрипту нужна обычная пользовательская
+сессия с `systemd --user`. При нескольких версиях PostgreSQL укажите каталог нужной
+версии **до проверки и запуска**, например `export PG_BINDIR=/usr/lib/postgresql/17/bin`.
 
-Для первого запуска или пересборки нужен доступ к реестрам npm и Cargo либо заполненные кеши.
+В OrbStack берите IPv4 интерфейса Ubuntu (обычно `eth0`), а не `en0` на Mac.
+Например, для `192.168.139.49/24` передайте `192.168.139.49` без `/24`.
+Порт `8443` должен быть свободен. Доступ с других устройств проверяется отдельно.
 
 ## Первый запуск
 
@@ -124,3 +178,10 @@ systemctl --user stop shifr-web shifr-api
 
 Проверьте вход со старым паролем, историю чата и скачивание вложения.
 Храните исходный дамп и том Compose до завершения проверки.
+
+## Sources
+
+[1] https://nodejs.org/en/download — Node.js — установка с nvm
+[2] https://github.com/nvm-sh/nvm — nvm — установка и загрузка окружения
+[3] https://rust-lang.org/tools/install — Rust — установка rustup и Cargo
+[4] https://www.postgresql.org/download/linux/ubuntu — PostgreSQL — пакеты Ubuntu
