@@ -37,7 +37,7 @@ async fn read(b: &mut Broker) -> Result<Value> {
     let line = b.next().await.ok_or(LOST)?.map_err(|_| LOST)?;
     serde_json::from_str(&line).map_err(|_| Error(500, "BROKER_PROTOCOL"))
 }
-pub async fn ready(State(app): State<App>) -> Response {
+pub(crate) async fn dependencies(app: &Service) -> (bool, bool) {
     let probe = async {
         let mut b = connect(&app.cfg).await?;
         write(&mut b, json!({"type":"health","token":app.cfg.token})).await?;
@@ -56,6 +56,10 @@ pub async fn ready(State(app): State<App>) -> Response {
         .await,
         Ok(Ok(true))
     );
+    (broker_ok, db_ok)
+}
+pub async fn ready(State(app): State<App>) -> Response {
+    let (broker_ok, db_ok) = dependencies(&app).await;
     let ok = broker_ok && db_ok;
     (
         if ok {

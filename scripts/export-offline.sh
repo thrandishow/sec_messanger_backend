@@ -15,9 +15,9 @@ package_dir=$1
 docker compose pull postgres
 docker compose build
 docker compose -f compose.setup.yaml build
-docker save -o "$package_dir/images.tar" postgres:17-bookworm shifr-svyaz-api:0.1.0 shifr-svyaz-web:0.1.0 shifr-svyaz-broker:0.1.0 shifr-svyaz-setup:0.2.0
+docker save -o "$package_dir/images.tar" postgres:17-bookworm shifr-svyaz-api:0.1.2 shifr-svyaz-web:0.1.2 shifr-svyaz-broker:0.1.0 shifr-svyaz-setup:0.2.1
 mkdir "$package_dir/bin"
-docker run --rm --pull never --network none --entrypoint /bin/cat shifr-svyaz-setup:0.2.0 /usr/local/bin/shifrctl > "$package_dir/bin/shifrctl-linux"
+docker run --rm --pull never --network none --entrypoint /bin/cat shifr-svyaz-setup:0.2.1 /usr/local/bin/shifrctl > "$package_dir/bin/shifrctl-linux"
 chmod 755 "$package_dir/bin/shifrctl-linux"
 cp compose.yaml compose.setup.yaml shifrctl change-ip.py "$package_dir/"
 cp scripts/start-offline.sh "$package_dir/start.sh"

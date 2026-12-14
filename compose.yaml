@@ -36,7 +36,7 @@ services:
     networks: [local]
 
   api:
-    image: shifr-svyaz-api:0.1.0
+    image: shifr-svyaz-api:0.1.2
     build: .
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
     restart: unless-stopped
@@ -71,7 +71,7 @@ services:
     networks: [local]
 
   web:
-    image: shifr-svyaz-web:0.1.0
+    image: shifr-svyaz-web:0.1.2
     build:
       context: ../project_front
     user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"

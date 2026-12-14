@@ -2,6 +2,7 @@ mod change;
 mod pki;
 mod services;
 mod setup;
+mod status;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -14,6 +15,7 @@ use std::{
 
 const HELP: &str = "shifrctl — администрирование Шифр-связи
 
+  shifrctl status            Службы, адрес, доступность HTTPS и сертификат
   shifrctl init LAN-IP       Создать .env, ключи и сертификаты
   shifrctl set-ip LAN-IP     Сменить адрес и применить сертификат
   shifrctl renew-cert        Продлить сертификат на текущем адресе
@@ -104,10 +106,11 @@ fn run() -> Result<()> {
         }
     }
     let words: Vec<_> = positionals.iter().map(String::as_str).collect();
+    let status = words == ["status"];
     let (init, ip) = match words.as_slice() {
         ["init" | "--ip", ip] => (true, Some(lan_ip(ip)?)),
         ["set-ip", ip] => (false, Some(lan_ip(ip)?)),
-        ["renew-cert"] => (false, None),
+        ["renew-cert"] | ["status"] => (false, None),
         _ => bail!("{HELP}"),
     };
     let native =
@@ -122,9 +125,18 @@ fn run() -> Result<()> {
                 .is_some_and(|p| p.join(".env").is_file() || p.join("installed").is_file()) =>
         {
             ensure!(
-                !compose.join(".env").is_file(),
+                !compose.join(".env").is_file()
+                    || (status
+                        && native
+                            .as_ref()
+                            .is_some_and(|p| p.join("installed").is_file())),
                 "Найдены две установки. Укажите --native или --compose."
             );
+            if status && compose.join(".env").is_file() {
+                eprintln!(
+                    "Найдены две конфигурации. Показана нативная установка. Для Docker: shifrctl --compose status"
+                );
+            }
             Mode::Native
         }
         None => Mode::Compose,
@@ -148,6 +160,9 @@ fn run() -> Result<()> {
         }
     }
     env::set_current_dir(&dir).with_context(|| format!("Не удалось открыть {}", dir.display()))?;
+    if status {
+        return status::report(mode);
+    }
     match (init, ip) {
         (true, Some(ip)) => setup::initialize(ip),
         _ => change::apply(mode, ip),

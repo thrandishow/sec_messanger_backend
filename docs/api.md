@@ -28,6 +28,7 @@
 | POST | `/api/admin/users` | `{nickname,password,role,department}` → 201 `{user}`; department — канал отдела или null |
 | POST | `/api/admin/users/:id` | `{role,department,active,password?}` → `{user}`; сессии пользователя отзываются |
 | POST | `/api/admin/departments` | `{channel:"#finance",name:"Финансы"}` → 201; системные каналы зарезервированы |
+| GET | `/api/admin/status` | Только администратор. `{version,uptimeSeconds,address,certificateExpires,services:{api,postgres,broker}}`, `Cache-Control: no-store`. Адрес — единственный частный HTTPS-адрес порта 8443 из разрешённых источников или `null`; срок сертификата API — строка OpenSSL в GMT или `null`. При недоступной БД авторизация может завершиться ошибкой. Веб-клиент проверяет Nginx отдельно через `/health/frontend`. |
 | GET | `/api/admin/audit?before=…` | `{entries,nextBefore}`; до 100 событий в порядке убывания ID |
 
 `user`: `{id,nickname,role,department,active}`. Роли: `admin`, `moderator`, `member`.

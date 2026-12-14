@@ -40,6 +40,21 @@ test('closed accounts, roles, departments, audit, file authorization and persist
   assert.equal((await req('/api/auth/register', '', { nickname: 'intruder', password, invitation: 'closed' })).statusCode, 403);
   assert.equal((await req('/api/admin/users', aliceCookie)).statusCode, 403);
   assert.equal((await req('/api/admin/audit', modCookie)).statusCode, 403);
+  for (const [cookie, expected] of [['', 401], [aliceCookie, 403], [modCookie, 403]] as const) {
+    const denied = await req('/api/admin/status', cookie);
+    assert.equal(denied.statusCode, expected);
+    assert.deepEqual(Object.keys(denied.json()), ['error']);
+  }
+  const state = await req('/api/admin/status', adminCookie);
+  assert.equal(state.statusCode, 200);
+  assert.equal(state.headers['cache-control'], 'no-store');
+  const snapshot = state.json();
+  assert.deepEqual(Object.keys(snapshot).sort(), ['address', 'certificateExpires', 'services', 'uptimeSeconds', 'version']);
+  assert.equal(snapshot.address, null); // Loopback-only test server: no connection QR.
+  assert.equal(snapshot.certificateExpires, null);
+  assert.ok(Number.isSafeInteger(snapshot.uptimeSeconds) && snapshot.uptimeSeconds >= 0);
+  assert.match(snapshot.version, /^\d+\.\d+\.\d+/);
+  assert.deepEqual(snapshot.services, { api: true, postgres: true, broker: false });
   assert.equal((await req('/api/admin/users', modCookie, { nickname: 'intruder', password, role: 'admin', department: null })).statusCode, 403);
   assert.equal((await req('/api/admin/users', adminCookie, { nickname: 'created', password, role: 'member', department: '#finance' })).statusCode, 201);
   assert.equal((await req('/api/admin/users', adminCookie, { nickname: 'invalid', password, role: 'member', department: '#missing' })).statusCode, 400);

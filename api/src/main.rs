@@ -6,6 +6,7 @@ mod http;
 mod legacy;
 mod resources;
 mod spaces;
+mod status;
 mod ws;
 use axum::{
     Json, Router,
@@ -52,6 +53,8 @@ impl IntoResponse for Error {
 type Result<T> = std::result::Result<T, Error>;
 type App = Arc<Service>;
 pub struct Service {
+    started: Instant,
+    certificate_expires: Option<String>,
     db: db::Store,
     cfg: Config,
     slots: Arc<Semaphore>,
@@ -333,6 +336,7 @@ fn routes(app: App) -> Router {
         .route("/api/messages/{id}/reaction", post(engagement::reaction))
         .route("/api/history", get(http::history))
         .route("/api/admin/audit", get(http::audit))
+        .route("/api/admin/status", get(status::snapshot))
         .route("/api/files/{id}", get(http::download))
         .layer(DefaultBodyLimit::max(4096))
         // A department roster contains an array of IDs; keep ordinary command limits small.
@@ -437,6 +441,8 @@ async fn run() -> Result<()> {
         .await
         .map_err(|_| Error::INTERNAL)??;
     let app = Arc::new(Service {
+        started: Instant::now(),
+        certificate_expires: status::expiration(cfg.cert.as_deref()),
         cfg,
         db: pool.clone(),
         slots: Arc::new(Semaphore::new(4)),

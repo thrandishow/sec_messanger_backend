@@ -24,7 +24,7 @@ pub fn check_interface(ip: Ipv4Addr) -> Result<()> {
     Ok(())
 }
 
-fn compose() -> Command {
+pub fn compose() -> Command {
     let mut c = Command::new("docker");
     c.env_remove("LAN_IP").arg("compose");
     c
@@ -105,33 +105,34 @@ impl Mode {
     }
 }
 
+pub fn check(ip: Ipv4Addr, path: &str) -> Result<bool> {
+    let response = output(Command::new("curl").args([
+        "--disable",
+        "--silent",
+        "--fail",
+        "--noproxy",
+        "*",
+        "--max-time",
+        "2",
+        "--max-filesize",
+        "4096",
+        "--cacert",
+        CA,
+        "--write-out",
+        "\\n%{http_code}",
+        &format!("https://{ip}:8443/health/{path}"),
+    ]))?;
+    let (body, code) = std::str::from_utf8(&response)?
+        .rsplit_once('\n')
+        .context("Нет HTTP-статуса")?;
+    let json: serde_json::Value = serde_json::from_str(body)?;
+    Ok(code == "200" && json["status"] == "ok")
+}
+
 pub fn wait_ready(ip: Ipv4Addr) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(40);
-    let check = |path: &str| -> Result<bool> {
-        let response = output(Command::new("curl").args([
-            "--disable",
-            "--silent",
-            "--fail",
-            "--noproxy",
-            "*",
-            "--max-time",
-            "2",
-            "--max-filesize",
-            "4096",
-            "--cacert",
-            CA,
-            "--write-out",
-            "\\n%{http_code}",
-            &format!("https://{ip}:8443/health/{path}"),
-        ]))?;
-        let (body, code) = std::str::from_utf8(&response)?
-            .rsplit_once('\n')
-            .context("Нет HTTP-статуса")?;
-        let json: serde_json::Value = serde_json::from_str(body)?;
-        Ok(code == "200" && json["status"] == "ok")
-    };
     loop {
-        if check("frontend").unwrap_or(false) && check("ready").unwrap_or(false) {
+        if check(ip, "frontend").unwrap_or(false) && check(ip, "ready").unwrap_or(false) {
             return Ok(());
         }
         ensure!(
